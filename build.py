@@ -12,7 +12,7 @@ app=ROOT/"app";build=ROOT/"build"
 if build.exists():shutil.rmtree(build)
 (build/"classes").mkdir(parents=True);(build/"dex").mkdir()
 run([BT/"aapt2","compile","--dir",app/"src/main/res","-o",build/"res.zip"])
-run([BT/"aapt2","link","-o",build/"unsigned.apk","-I",AJ,build/"res.zip","--manifest",app/"src/main/AndroidManifest.xml","--min-sdk-version","26","--target-sdk-version","36","--version-code","1","--version-name","1.0"])
+run([BT/"aapt2","link","-o",build/"unsigned.apk","-I",AJ,build/"res.zip","--manifest",app/"src/main/AndroidManifest.xml","--min-sdk-version","26","--target-sdk-version","36","--version-code","2","--version-name","1.1"])
 src=list((app/"src/main/java").rglob("*.java"))
 run([JDK/"javac","-encoding","UTF-8","-source","17","-target","17","-cp",AJ,"-d",build/"classes"]+src)
 classes=list((build/"classes").rglob("*.class"));print("classes",len(classes))
@@ -22,7 +22,7 @@ with zipfile.ZipFile(build/"unsigned.apk","a",zipfile.ZIP_DEFLATED) as z:
 ks=ROOT/"debug.keystore"
 if not ks.exists():run([JDK/"keytool","-genkeypair","-keystore",ks,"-storepass","android","-keypass","android","-alias","androiddebugkey","-keyalg","RSA","-keysize","2048","-validity","10000","-dname","CN=Android Debug,O=Android,C=US"])
 run([BT/"zipalign","-f","-p","4",build/"unsigned.apk",build/"aligned.apk"])
-out=ROOT/"phonefeed-v1.0.apk"
+out=ROOT/"phonefeed-v1.1.apk"
 run([BT/"apksigner","sign","--ks",ks,"--ks-pass","pass:android","--key-pass","pass:android","--out",out,build/"aligned.apk"])
 run([BT/"apksigner","verify","--print-certs",out])
 p=run([BT/"aapt","dump","badging",out]);print("\n".join(p.stdout.splitlines()[:5]))

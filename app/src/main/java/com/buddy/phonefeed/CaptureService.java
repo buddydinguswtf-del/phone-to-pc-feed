@@ -19,6 +19,10 @@ import java.io.*;
 import java.net.*;
 import java.nio.ByteBuffer;
 import java.util.*;
+import android.media.AudioRecord;
+import android.media.AudioFormat;
+import android.media.MediaRecorder;
+import android.util.Base64;
 
 public class CaptureService extends Service {
   static final String ACTION_START = "com.buddy.phonefeed.START";
@@ -28,7 +32,10 @@ public class CaptureService extends Service {
   static volatile String lastStatus = null;
 
   String server, token;
-  boolean useScreen, useCamera, front;
+  boolean useScreen, useCamera, front, useMic;
+  static volatile boolean muted = false;
+  static volatile float gain = 1f;
+  AudioSender audioSender;
   MediaProjection projection;
   VirtualDisplay vdisplay;
   ImageReader screenReader, camReader;
@@ -56,6 +63,9 @@ public class CaptureService extends Service {
     useScreen = intent.getBooleanExtra("screen", true);
     useCamera = intent.getBooleanExtra("camera", true);
     front = intent.getBooleanExtra("front", true);
+    useMic = intent.getBooleanExtra("mic", true);
+    muted = intent.getBooleanExtra("muted", false);
+    gain = intent.getFloatExtra("gain", 1f);
     int resultCode = intent.getIntExtra("resultCode", Activity.RESULT_CANCELED);
     Intent data = null;
     if (Build.VERSION.SDK_INT >= 33) data = intent.getParcelableExtra("data", Intent.class);
@@ -74,7 +84,8 @@ public class CaptureService extends Service {
         camSender = new FrameSender("camera"); camSender.start();
         startCamera();
       }
-      broadcast("Streaming" + (useScreen ? " screen" : "") + (useCamera ? " + camera" : "")
+      if (useMic) { audioSender = new AudioSender(); audioSender.start(); }
+      broadcast("Streaming" + (useScreen ? " screen" : "") + (useCamera ? " + camera" : "") + (useMic ? " + mic" : "")
           + " to PC. Tap STOP to end.");
     } catch (Exception e) {
       broadcast("Start failed: " + e.getMessage());
@@ -111,6 +122,8 @@ public class CaptureService extends Service {
       type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION;
     if (Build.VERSION.SDK_INT >= 30 && useCamera)
       type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA;
+    if (Build.VERSION.SDK_INT >= 30 && useMic)
+      type |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
     if (Build.VERSION.SDK_INT >= 29 && type != 0) startForeground(42, n, type);
     else startForeground(42, n);
   }
@@ -345,6 +358,71 @@ public class CaptureService extends Service {
     }
   }
 
+  // ---------- mic audio: PCM16 16k mono, WS binary frames ----------
+  class AudioSender extends Thread {
+    volatile boolean alive = true; volatile Socket sock;
+    AudioSender() { setDaemon(true); }
+    void shutdown() { alive = false; try { if (sock != null) sock.close(); } catch (Exception ignored) {} }
+    public void run() {
+      AudioRecord rec = null;
+      try {
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED)
+          throw new IllegalStateException("mic permission not granted");
+        int min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT);
+        rec = new AudioRecord(MediaRecorder.AudioSource.MIC, 16000,
+            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+            Math.max(min, 6400));
+        if (rec.getState() != AudioRecord.STATE_INITIALIZED)
+          throw new IllegalStateException("AudioRecord init failed");
+        URI uri = new URI(server.trim());
+        String host = uri.getHost(); int port = uri.getPort() > 0 ? uri.getPort() : 80;
+        sock = new Socket(); sock.connect(new InetSocketAddress(host, port), 8000);
+        sock.setTcpNoDelay(true);
+        OutputStream out = sock.getOutputStream();
+        InputStream in = new BufferedInputStream(sock.getInputStream());
+        String key = Base64.encodeToString(new byte[16], Base64.NO_WRAP);
+        out.write(("GET /audio.ws?token=" + URLEncoder.encode(token.trim(), "UTF-8")
+            + " HTTP/1.1\r\nHost: " + host + ":" + port
+            + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
+            + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n").getBytes("UTF-8"));
+        out.flush();
+        StringBuilder head = new StringBuilder(); int c;
+        while (!head.toString().endsWith("\r\n\r\n") && (c = in.read()) != -1)
+          head.append((char) c);
+        if (!head.toString().contains("101"))
+          throw new IOException("audio handshake: " + head.toString().split("\r\n")[0]);
+        rec.startRecording();
+        broadcast("Mic sound streaming to PC" + (muted ? " (muted)" : "") + ".");
+        byte[] buf = new byte[640]; Random rnd = new Random();
+        while (alive && running) {
+          int n = rec.read(buf, 0, buf.length);
+          if (n <= 0) continue;
+          byte[] frame = Arrays.copyOf(buf, n);
+          if (muted) Arrays.fill(frame, (byte) 0);
+          else if (gain != 1f) for (int i = 0; i + 1 < frame.length; i += 2) {
+            int v = (short) ((frame[i] & 0xFF) | ((frame[i+1] & 0xFF) << 8));
+            v = Math.max(-32768, Math.min(32767, (int) (v * gain)));
+            frame[i] = (byte) v; frame[i+1] = (byte) (v >> 8);
+          }
+          byte[] mask = new byte[4]; rnd.nextBytes(mask);
+          ByteArrayOutputStream f = new ByteArrayOutputStream();
+          f.write(0x82);
+          if (frame.length < 126) f.write(0x80 | frame.length);
+          else { f.write(0x80 | 126); f.write(frame.length >> 8); f.write(frame.length); }
+          f.write(mask);
+          for (int i = 0; i < frame.length; i++) f.write(frame[i] ^ mask[i % 4]);
+          out.write(f.toByteArray()); out.flush();
+        }
+      } catch (Exception e) {
+        if (alive && running) broadcast("Mic sound error: " + e.getMessage());
+      } finally {
+        try { if (rec != null) { rec.stop(); rec.release(); } } catch (Exception ignored) {}
+        shutdown();
+      }
+    }
+  }
   void broadcast(String msg) {
     lastStatus = msg;
     Intent i = new Intent(ACTION_STATUS);
@@ -358,6 +436,7 @@ public class CaptureService extends Service {
     running = false;
     try { if (screenSender != null) screenSender.shutdown(); } catch (Exception ignored) {}
     try { if (camSender != null) camSender.shutdown(); } catch (Exception ignored) {}
+    try { if (audioSender != null) audioSender.shutdown(); } catch (Exception ignored) {}
     try { if (vdisplay != null) vdisplay.release(); } catch (Exception ignored) {}
     try { if (projection != null) projection.stop(); } catch (Exception ignored) {}
     try { if (camSession != null) camSession.close(); } catch (Exception ignored) {}

@@ -32,6 +32,14 @@ SOURCES = ("screen", "camera")
 state = {s: {"jpeg": None, "time": 0.0, "count": 0, "bytes": 0,
              "times": deque(maxlen=60)} for s in SOURCES}
 cond = threading.Condition()
+try:
+    from audio_feed import AudioHub, Player, ws_accept, ws_recv, ws_send, FRAME_BYTES
+    audio_hub = AudioHub("phone-mic"); audio_hub.state["error"] = None
+    audio_hub.state["backend"] = "phone mic via WS"
+    player = Player()
+except Exception as _e:
+    audio_hub = None; player = None
+audio_rec = {"file": None, "path": None, "frames": 0}
 recording = {}  # source -> {file, path, count, bytes, start}
 
 def fps(s):
@@ -49,7 +57,9 @@ def status_obj():
             "recording": s in recording,
             "record_file": recording[s]["path"].name if s in recording else None,
             "record_frames": recording[s]["count"] if s in recording else 0}
-        for s in SOURCES}}
+        for s in SOURCES},
+        "audio": audio_hub.status() if audio_hub else None,
+        "player": dict(player.state) if player else None}
 
 def start_record(s):
     if s in recording: return {"ok": True, "already": True, "file": recording[s]["path"].name}
@@ -75,6 +85,22 @@ def stop_record(s):
     log(f"record stop {s}: {meta}")
     return {"ok": True, **meta}
 
+def start_audio_record():
+    if audio_rec["file"]: return {"already": True, "file": audio_rec["path"].name}
+    import wave
+    name = f"phone_audio_{time.strftime('%Y%m%d_%H%M%S')}.wav"
+    path = REC_DIR / name
+    f = wave.open(str(path), "wb"); f.setnchannels(1); f.setsampwidth(2); f.setframerate(16000)
+    audio_rec.update(file=f, path=path, frames=0)
+    return {"file": name}
+def stop_audio_record():
+    f = audio_rec["file"]
+    if not f: return {"already": True}
+    frames, name = audio_rec["frames"], audio_rec["path"].name
+    try: f.close()
+    except Exception: pass
+    audio_rec.update(file=None, path=None, frames=0)
+    return {"file": name, "frames": frames, "duration_s": round(frames * 0.02, 1)}
 VIEWER = """<!doctype html><html><head><meta charset="utf-8">
 <title>Phone Feed - PC Viewer</title>
 <style>body{background:#111;color:#eee;font-family:sans-serif;margin:12px}
@@ -88,7 +114,11 @@ button{font-size:16px;padding:8px 14px;margin:4px;cursor:pointer}
 <button onclick="rec('stop')">[STOP] Stop recording</button>
 <button onclick="snap('screen')">Snapshot screen</button>
 <button onclick="snap('camera')">Snapshot camera</button>
-</div><div id="status">waiting...</div>
+</div><div><button id="audioBtn" onclick="toggleAudio()">[SOUND] Play phone mic</button>
+<button onclick="muteAudio()" id="muteBtn">Mute</button>
+<label>Volume <input type="range" id="vol" min="0" max="200" value="100" oninput="setVol()"></label>
+<span id="audioStatus"></span></div>
+<div id="status">waiting...</div>
 <div class="row">
 <div class="pane"><h3>Phone screen</h3><img id="screen"></div>
 <div class="pane"><h3>Phone camera</h3><img id="camera"></div>
@@ -111,6 +141,25 @@ async function poll(){try{const r=await fetch('/status?token='+encodeURIComponen
  document.getElementById('status').textContent=t;}catch(e){
  document.getElementById('status').textContent='status error '+e;}}
 setInterval(poll,1000);poll();
+let actx=null,aws=null,again=0,muted=false,nextT=0;
+function toggleAudio(){ if(aws){aws.close();aws=null;document.getElementById('audioBtn').textContent='[SOUND] Play phone mic';return;}
+ actx=actx||new (window.AudioContext||window.webkitAudioContext)({sampleRate:16000});
+ again=actx.createGain();again.connect(actx.destination);nextT=actx.currentTime+0.1;
+ aws=new WebSocket('ws://'+location.host+'/audio/listen.ws?token='+encodeURIComponent(tok));
+ aws.binaryType='arraybuffer';
+ aws.onmessage=e=>{ if(typeof e.data==='string')return;
+  const pcm=new Int16Array(e.data), buf=actx.createBuffer(1,pcm.length,16000), ch=buf.getChannelData(0);
+  for(let i=0;i<pcm.length;i++)ch[i]=pcm[i]/32768;
+  const src=actx.createBufferSource();src.buffer=buf;src.connect(again);
+  nextT=Math.max(nextT,actx.currentTime+0.05);src.start(nextT);nextT+=buf.duration; };
+ aws.onopen=()=>{document.getElementById('audioBtn').textContent='[SOUND] Stop phone mic';
+  document.getElementById('audioStatus').textContent='listening';};
+ aws.onclose=()=>{aws=null;document.getElementById('audioStatus').textContent='audio closed';}; }
+function muteAudio(){muted=!muted;if(again)again.gain.value=muted?0:document.getElementById('vol').value/100;
+ document.getElementById('muteBtn').textContent=muted?'Unmute':'Mute';
+ fetch('/audio/settings?token='+encodeURIComponent(tok),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({muted:muted})});}
+function setVol(){const v=document.getElementById('vol').value/100;if(again&&!muted)again.gain.value=v;
+ fetch('/audio/settings?token='+encodeURIComponent(tok),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({volume:v})});}
 </script></body></html>"""
 
 class H(BaseHTTPRequestHandler):
@@ -167,11 +216,21 @@ class H(BaseHTTPRequestHandler):
                 cond.notify_all()
             return self._send(200, {"ok": True, "source": src,
                                     "frames": state[src]["count"]})
+        if u.path == "/audio/settings":
+            try:
+                d = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            except Exception:
+                return self._send(400, {"error": "bad json"})
+            if player is None: return self._send(503, {"error": "audio unavailable"})
+            return self._send(200, {"ok": True, "player": player.set(d.get("muted"), d.get("volume"))})
         if u.path in ("/record/start", "/record/stop"):
             if src not in SOURCES:
                 return self._send(400, {"error": "source must be screen|camera"})
             fn = start_record if u.path.endswith("start") else stop_record
-            return self._send(200, fn(src))
+            out = fn(src)
+            if src == "screen":
+                out["audio"] = start_audio_record() if u.path.endswith("start") else stop_audio_record()
+            return self._send(200, out)
         return self._send(404, {"error": "not found"})
 
     def do_GET(self):
@@ -188,6 +247,11 @@ class H(BaseHTTPRequestHandler):
             files = [{"name": p.name, "bytes": p.stat().st_size}
                      for p in sorted(REC_DIR.glob("*.mjpeg"))]
             return self._send(200, {"recordings": files})
+        if u.path == "/audio/listen.ws":
+            if audio_hub is None: return self._send(503, {"error": "audio unavailable"})
+            return audio_hub.serve_ws(self)
+        if u.path == "/audio.ws":
+            return self._audio_recv()
         for s in SOURCES:
             if u.path == f"/snapshot/{s}.jpg":
                 jpg = state[s]["jpeg"]
@@ -197,6 +261,29 @@ class H(BaseHTTPRequestHandler):
                 return self._stream(s)
         return self._send(404, {"error": "not found"})
 
+    def _audio_recv(self):
+        """Phone mic -> hub (viewer listen) + PC speakers + optional WAV record."""
+        if audio_hub is None or not ws_accept(self):
+            return
+        log("phone mic audio connected")
+        try:
+            ws_send(self.wfile, '{"type":"hello","codec":"pcm_s16le","sample_rate":16000,"channels":1}')
+            while True:
+                op, data = ws_recv(self.rfile)
+                if op is None: break
+                if op == 9:
+                    ws_send(self.wfile, data, opcode=10); continue
+                if op != 2 or not data: continue
+                # split/coalesce to 20ms frames
+                for i in range(0, len(data) - FRAME_BYTES + 1, FRAME_BYTES):
+                    frame = data[i:i + FRAME_BYTES]
+                    audio_hub.publish(frame)
+                    if player: player.play(frame)
+                    if audio_rec["file"]:
+                        audio_rec["file"].write(frame); audio_rec["frames"] += 1
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        log("phone mic audio disconnected")
     def _stream(self, s):
         self.send_response(200)
         self.send_header("Content-Type",

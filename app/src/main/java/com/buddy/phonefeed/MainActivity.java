@@ -14,7 +14,7 @@ public class MainActivity extends Activity {
   static final String DEF_SERVER = "http://100.x.x.x:8899";
   static final String DEF_TOKEN = "CHANGE_ME";
   EditText server, token;
-  CheckBox screenBox, cameraBox;
+  CheckBox screenBox, cameraBox, micBox, muteBox; SeekBar gainBar;
   RadioButton frontBtn, backBtn;
   Button startBtn;
   TextView status;
@@ -56,6 +56,17 @@ public class MainActivity extends Activity {
     screenBox = check("Send screen", p.getBoolean("screen", true));
     cameraBox = check("Send camera", p.getBoolean("camera", true));
     root.addView(screenBox); root.addView(cameraBox);
+    micBox = check("Send microphone (sound to PC)", p.getBoolean("mic", true));
+    muteBox = check("Mute mic", p.getBoolean("muted", false));
+    root.addView(micBox); root.addView(muteBox);
+    TextView gainLbl = label("Mic volume / gain"); root.addView(gainLbl);
+    gainBar = new SeekBar(this); gainBar.setMax(200);
+    gainBar.setProgress(p.getInt("gain", 100)); root.addView(gainBar);
+    muteBox.setOnCheckedChangeListener((v,on)->{ CaptureService.muted=on; savePrefs(); });
+    gainBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+      public void onProgressChanged(SeekBar b,int v,boolean u){ CaptureService.gain=v/100f; }
+      public void onStartTrackingTouch(SeekBar b){}
+      public void onStopTrackingTouch(SeekBar b){ savePrefs(); } });
 
     RadioGroup rg = new RadioGroup(this);
     rg.setOrientation(LinearLayout.HORIZONTAL);
@@ -119,17 +130,21 @@ public class MainActivity extends Activity {
       .putString("token", token.getText().toString().trim())
       .putBoolean("screen", screenBox.isChecked())
       .putBoolean("camera", cameraBox.isChecked())
-      .putBoolean("front", frontBtn.isChecked()).apply();
+      .putBoolean("front", frontBtn.isChecked())
+      .putBoolean("mic", micBox.isChecked()).putBoolean("muted", muteBox.isChecked())
+      .putInt("gain", gainBar.getProgress()).apply();
   }
 
   void beginStart() {
     savePrefs();
-    if (!screenBox.isChecked() && !cameraBox.isChecked()) {
-      status.setText("Pick screen, camera, or both."); return;
+    if (!screenBox.isChecked() && !cameraBox.isChecked() && !micBox.isChecked()) {
+      status.setText("Pick screen, camera, mic, or a combo."); return;
     }
     ArrayList<String> need = new ArrayList<>();
     if (cameraBox.isChecked() && checkSelfPermission(Manifest.permission.CAMERA)
         != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.CAMERA);
+    if (micBox.isChecked() && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+        != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.RECORD_AUDIO);
     if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
         != PackageManager.PERMISSION_GRANTED) need.add(Manifest.permission.POST_NOTIFICATIONS);
     if (!need.isEmpty()) {
@@ -166,6 +181,9 @@ public class MainActivity extends Activity {
     i.putExtra("screen", screenBox.isChecked());
     i.putExtra("camera", cameraBox.isChecked());
     i.putExtra("front", frontBtn.isChecked());
+    i.putExtra("mic", micBox.isChecked());
+    i.putExtra("muted", muteBox.isChecked());
+    i.putExtra("gain", gainBar.getProgress() / 100f);
     i.putExtra("resultCode", resultCode);
     if (data != null) i.putExtra("data", data);
     if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
