@@ -1,0 +1,8 @@
+*.apk
+*.exe
+*.zip
+*.keystore
+*config*.json
+connection.txt
+build/
+__pycache__/
